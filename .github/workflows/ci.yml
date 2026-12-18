@@ -21,10 +21,15 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfuse3-dev pkg-config libssl-dev libfontconfig1-dev
+          sudo apt-get install -y libfuse3-dev fuse3 pkg-config libssl-dev libfontconfig1-dev
 
       - name: Check workspace
         run: cargo check --workspace --verbose
 
       - name: Run unit tests
         run: cargo test --workspace --verbose
+
+      - name: Integration test (FUSE mount against a fake Drive)
+        run: |
+          cargo build -p gdsyncd
+          python3 -I tests/integration/run.py

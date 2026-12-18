@@ -32,7 +32,25 @@ struct PermissionList {
     permissions: Vec<Permission>,
 }
 
-const API: &str = "https://www.googleapis.com/drive/v3";
+const DEFAULT_API: &str = "https://www.googleapis.com/drive/v3";
+const DEFAULT_UPLOAD_API: &str = "https://www.googleapis.com/upload/drive/v3";
+
+/// Base URL of the Drive API. `GDSYNC_API_BASE` (e.g. `http://127.0.0.1:8765`) points the
+/// client at a fake Drive server; it's only used by the integration tests.
+fn api_base(default: &str, suffix: &str) -> String {
+    match std::env::var("GDSYNC_API_BASE") {
+        Ok(base) if !base.is_empty() => format!("{}{suffix}", base.trim_end_matches('/')),
+        _ => default.to_string(),
+    }
+}
+
+fn api() -> String {
+    api_base(DEFAULT_API, "/drive/v3")
+}
+
+fn upload_api() -> String {
+    api_base(DEFAULT_UPLOAD_API, "/upload/drive/v3")
+}
 const FILE_FIELDS: &str = "id,name,mimeType,size,md5Checksum,modifiedTime,parents,trashed,webViewLink,shortcutDetails";
 
 #[derive(Deserialize, Debug, Clone)]
@@ -93,7 +111,6 @@ struct StartPageToken {
     start_page_token: String,
 }
 
-const UPLOAD_API: &str = "https://www.googleapis.com/upload/drive/v3";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -234,7 +251,7 @@ impl Drive {
 
     pub async fn get_file(&self, id: &str) -> Result<RemoteFile> {
         let fields = FILE_FIELDS;
-        Ok(self.get(&format!("{API}/files/{id}"), &[("fields", fields)]).await?.json().await?)
+        Ok(self.get(&format!("{}/files/{id}", api()), &[("fields", fields)]).await?.json().await?)
     }
 
     async fn list(&self, q: &str, mut on_page: impl FnMut(Vec<RemoteFile>) -> Result<()>) -> Result<()> {
@@ -250,7 +267,7 @@ impl Drive {
             if let Some(p) = &page {
                 query.push(("pageToken", p.as_str()));
             }
-            let list: FileList = self.get(&format!("{API}/files"), &query).await?.json().await?;
+            let list: FileList = self.get(&format!("{}/files", api()), &query).await?.json().await?;
             on_page(list.files)?;
             match list.next_page_token {
                 Some(p) => page = Some(p),
@@ -306,7 +323,7 @@ impl Drive {
     }
 
     pub async fn start_page_token(&self) -> Result<String> {
-        let r: StartPageToken = self.get(&format!("{API}/changes/startPageToken"), &[]).await?.json().await?;
+        let r: StartPageToken = self.get(&format!("{}/changes/startPageToken", api()), &[]).await?.json().await?;
         Ok(r.start_page_token)
     }
 
@@ -318,7 +335,7 @@ impl Drive {
         loop {
             let list: ChangeList = self
                 .get(
-                    &format!("{API}/changes"),
+                    &format!("{}/changes", api()),
                     &[
                         ("pageToken", page.as_str()),
                         ("fields", fields.as_str()),
@@ -341,7 +358,7 @@ impl Drive {
 
     /// Downloads the content of a (non Google Docs) file to `dest`, atomically.
     pub async fn download(&self, id: &str, dest: &Path) -> Result<()> {
-        let mut resp = self.get(&format!("{API}/files/{id}"), &[("alt", "media")]).await?;
+        let mut resp = self.get(&format!("{}/files/{id}", api()), &[("alt", "media")]).await?;
         let tmp = dest.with_extension("part");
         let download_res: Result<()> = async {
             let mut f = tokio::fs::File::create(&tmp).await?;
@@ -363,7 +380,7 @@ impl Drive {
 
     /// Query Drive storage quota and user email: returns (used_bytes, total_limit_bytes, email).
     pub async fn about_info(&self) -> Result<(u64, u64, Option<String>)> {
-        let resp = self.get(&format!("{API}/about"), &[("fields", "storageQuota,user(emailAddress,displayName)")]).await?;
+        let resp = self.get(&format!("{}/about", api()), &[("fields", "storageQuota,user(emailAddress,displayName)")]).await?;
         let about: AboutResponse = resp.json().await?;
         let quota = about.storage_quota.unwrap_or(StorageQuota { limit: None, usage: None });
         let usage = quota.usage.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
@@ -385,7 +402,7 @@ impl Drive {
             "parents": [parent_id],
             "mimeType": FOLDER_MIME
         });
-        let resp = self.post_json(&format!("{API}/files"), &[("fields", FILE_FIELDS)], &body).await?;
+        let resp = self.post_json(&format!("{}/files", api()), &[("fields", FILE_FIELDS)], &body).await?;
         Ok(resp.json().await?)
     }
 
@@ -399,21 +416,21 @@ impl Drive {
                 "targetId": target_id
             }
         });
-        let resp = self.post_json(&format!("{API}/files"), &[("fields", FILE_FIELDS)], &body).await?;
+        let resp = self.post_json(&format!("{}/files", api()), &[("fields", FILE_FIELDS)], &body).await?;
         Ok(resp.json().await?)
     }
 
     /// Moves a file to Google Drive trash.
     pub async fn trash_remote_file(&self, file_id: &str) -> Result<()> {
         let body = serde_json::json!({ "trashed": true });
-        self.patch_json(&format!("{API}/files/{file_id}"), &[], &body).await?;
+        self.patch_json(&format!("{}/files/{file_id}", api()), &[], &body).await?;
         Ok(())
     }
 
     /// Renames a remote file or folder.
     pub async fn rename_remote_file(&self, file_id: &str, new_name: &str) -> Result<RemoteFile> {
         let body = serde_json::json!({ "name": new_name });
-        let resp = self.patch_json(&format!("{API}/files/{file_id}"), &[("fields", FILE_FIELDS)], &body).await?;
+        let resp = self.patch_json(&format!("{}/files/{file_id}", api()), &[("fields", FILE_FIELDS)], &body).await?;
         Ok(resp.json().await?)
     }
 
@@ -425,7 +442,7 @@ impl Drive {
             ("removeParents", old_parent),
             ("fields", FILE_FIELDS),
         ];
-        let resp = self.patch_json(&format!("{API}/files/{file_id}"), &query, &body).await?;
+        let resp = self.patch_json(&format!("{}/files/{file_id}", api()), &query, &body).await?;
         Ok(resp.json().await?)
     }
 
@@ -447,7 +464,7 @@ impl Drive {
         let ct = format!("multipart/related; boundary={boundary}");
         let resp = self.request_bytes(
             reqwest::Method::POST,
-            &format!("{UPLOAD_API}/files"),
+            &format!("{}/files", upload_api()),
             &[("uploadType", "multipart"), ("fields", FILE_FIELDS)],
             Some((body, ct)),
         ).await?;
@@ -458,7 +475,7 @@ impl Drive {
     pub async fn update_remote_file(&self, file_id: &str, mime: &str, data: Vec<u8>) -> Result<RemoteFile> {
         let resp = self.request_bytes(
             reqwest::Method::PATCH,
-            &format!("{UPLOAD_API}/files/{file_id}"),
+            &format!("{}/files/{file_id}", upload_api()),
             &[("uploadType", "media"), ("fields", FILE_FIELDS)],
             Some((data, mime.to_string())),
         ).await?;
@@ -669,7 +686,7 @@ impl Drive {
         let session_url = self
             .start_resumable_session(
                 reqwest::Method::POST,
-                &format!("{UPLOAD_API}/files"),
+                &format!("{}/files", upload_api()),
                 &[("uploadType", "resumable"), ("fields", FILE_FIELDS)],
                 mime,
                 size,
@@ -704,7 +721,7 @@ impl Drive {
         let session_url = self
             .start_resumable_session(
                 reqwest::Method::PATCH,
-                &format!("{UPLOAD_API}/files/{file_id}"),
+                &format!("{}/files/{file_id}", upload_api()),
                 &[("uploadType", "resumable"), ("fields", FILE_FIELDS)],
                 mime,
                 size,
@@ -719,7 +736,7 @@ impl Drive {
     pub async fn list_permissions(&self, file_id: &str) -> Result<Vec<Permission>> {
         let resp: PermissionList = self
             .get(
-                &format!("{API}/files/{file_id}/permissions"),
+                &format!("{}/files/{file_id}/permissions", api()),
                 &[("fields", "permissions(id,type,role,emailAddress,displayName)")],
             )
             .await?
@@ -745,7 +762,7 @@ impl Drive {
         }
         let resp = self
             .post_json(
-                &format!("{API}/files/{file_id}/permissions"),
+                &format!("{}/files/{file_id}/permissions", api()),
                 &[("fields", "id,type,role,emailAddress,displayName")],
                 &body,
             )
@@ -758,7 +775,7 @@ impl Drive {
         let _ = self
             .request_bytes(
                 reqwest::Method::DELETE,
-                &format!("{API}/files/{file_id}/permissions/{permission_id}"),
+                &format!("{}/files/{file_id}/permissions/{permission_id}", api()),
                 &[],
                 None,
             )
@@ -776,7 +793,7 @@ impl Drive {
         let body = serde_json::json!({ "role": role });
         let resp = self
             .patch_json(
-                &format!("{API}/files/{file_id}/permissions/{permission_id}"),
+                &format!("{}/files/{file_id}/permissions/{permission_id}", api()),
                 &[("fields", "id,type,role,emailAddress,displayName")],
                 &body,
             )

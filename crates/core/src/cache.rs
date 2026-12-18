@@ -26,6 +26,9 @@ pub struct Cache {
     max_bytes: Arc<AtomicU64>,
     /// One lock per file id so concurrent opens trigger a single download.
     inflight: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Serializes id changes (a new file getting its Drive id, its blob renamed) with
+    /// the filesystem operations that resolve an inode to its blob path.
+    id_lock: Mutex<()>,
 }
 
 impl Cache {
@@ -37,6 +40,7 @@ impl Cache {
             drive,
             max_bytes: Arc::new(AtomicU64::new(max_bytes)),
             inflight: Mutex::new(HashMap::new()),
+            id_lock: Mutex::new(()),
         })
     }
 
@@ -52,13 +56,22 @@ impl Cache {
         self.dir.join(id)
     }
 
-    /// True if there's a local copy matching the current remote version.
+    /// Held while an item's id/blob path changes or is resolved to open its blob.
+    /// Never hold it across an `.await`.
+    pub fn id_lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.id_lock.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// True if there's a local copy matching the current remote version, or a local
+    /// copy with changes not yet uploaded (which must never be replaced by a download).
     pub fn is_fresh(&self, item: &Item) -> bool {
-        if item.id.starts_with("local_") && self.path(&item.id).exists() {
+        if !self.path(&item.id).exists() {
+            return false;
+        }
+        if item.id.starts_with("local_") || self.db.cache_local_gen(&item.id).unwrap_or(0) > 0 {
             return true;
         }
         matches!(self.db.cache_version(&item.id), Ok(Some(v)) if v == item.version())
-            && self.path(&item.id).exists()
     }
 
     /// Returns the path of an up-to-date local copy, downloading it if needed.

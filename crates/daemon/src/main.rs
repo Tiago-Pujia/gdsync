@@ -46,6 +46,8 @@ fn main() -> Result<()> {
 
     let rt = tokio::runtime::Runtime::new()?;
     let db = Arc::new(Db::open(&db_path())?);
+    // Tasks interrupted by a previous shutdown are not being processed anymore.
+    db.reset_started_uploads()?;
     let drive = Arc::new(Drive::new(cfg.clone())?);
     let cache = Arc::new(Cache::new(
         cache_dir().join("blobs"),
@@ -80,12 +82,11 @@ fn main() -> Result<()> {
         let (total_s, used_s) = (total_space.clone(), used_space.clone());
         let upload_notify = upload_notify.clone();
         let handles_worker = handles.clone();
+        let db_busy = db.clone();
         let is_busy = move |file_id: &str| {
+            let Ok(Some(item)) = db_busy.by_id(file_id) else { return false };
             let h = handles_worker.lock().unwrap();
-            h.values().any(|f| match f {
-                fs::OpenFile::DiskRw { item_id, .. } => item_id == file_id,
-                _ => false,
-            })
+            h.values().any(|f| matches!(f, fs::OpenFile::DiskRw { ino, .. } if *ino == item.ino))
         };
         let mut sigusr1 = rt.block_on(async {
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::user_defined1())

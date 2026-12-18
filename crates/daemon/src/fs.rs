@@ -7,7 +7,7 @@ use fuser::{
 use gdsync_core::cache::Cache;
 use gdsync_core::db::{Db, Item, ROOT_INO};
 use gdsync_core::drive::FOLDER_MIME;
-use gdsync_core::names::{desktop_link_resolved, is_temp_file, local_entries};
+use gdsync_core::names::{self, desktop_link_resolved, local_entries};
 use libc::{EACCES, EBADF, EEXIST, EIO, EISDIR, ENODATA, ENOENT, ENOTDIR, ENOTEMPTY, ERANGE};
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -24,7 +24,9 @@ const TTL: Duration = Duration::from_secs(1);
 
 pub enum OpenFile {
     Disk(File),
-    DiskRw { file: File, item_id: String, dirty: bool },
+    /// Writable handle. Keyed by inode, which (unlike the item id) stays the same when a
+    /// new file gets its Drive id or an editor's save replaces an existing file.
+    DiskRw { file: File, ino: u64, dirty: bool },
     Mem(Vec<u8>),
 }
 
@@ -73,6 +75,15 @@ impl DriveFs {
     fn enqueue(&self, file_id: &str, op: &str, payload: Option<&str>) {
         if let Ok(_) = self.db.enqueue_upload(file_id, op, payload) {
             self.notify_upload.notify_one();
+        }
+    }
+
+    /// Records a local content change of `ino` (see `Db::mark_local_change`).
+    fn mark_changed(&self, ino: u64, size: u64, enqueue: bool) {
+        match self.db.mark_local_change(ino, size, gdsync_core::now(), enqueue) {
+            Ok(Some((_, true))) => self.notify_upload.notify_one(),
+            Ok(_) => {}
+            Err(e) => warn!("db: no se pudo registrar el cambio local de ino {ino}: {e:#}"),
         }
     }
 
@@ -130,37 +141,17 @@ impl DriveFs {
 
     /// True if `dir` itself or any ancestor is a local-only temporary folder (e.g. `.Trash-1000`).
     fn is_local_temp_folder(&self, dir: &Item) -> bool {
-        let mut curr = Some(dir.clone());
-        let mut hops = 0;
-        while let Some(it) = curr {
-            if hops > 32 {
-                break;
-            }
-            hops += 1;
-            if it.id.starts_with("local_") && is_temp_file(&it.name) {
-                return true;
-            }
-            curr = it.parent_id.as_deref().and_then(|pid| self.db.by_id(pid).ok().flatten());
-        }
-        false
+        names::is_local_temp_folder(&self.db, dir)
     }
 
     /// True if `name` is temporary or lives inside a local-only temporary folder (e.g. `.Trash-1000/files`).
     fn is_temp_context(&self, parent: &Item, name: &str) -> bool {
-        is_temp_file(name) || self.is_local_temp_folder(parent)
+        names::is_temp_file(name) || self.is_local_temp_folder(parent)
     }
 
     /// True if `item` itself is temporary or lives inside a local-only temporary folder.
     fn is_temp_item(&self, item: &Item) -> bool {
-        if is_temp_file(&item.name) {
-            return true;
-        }
-        if let Some(pid) = item.parent_id.as_deref() {
-            if let Ok(Some(parent)) = self.db.by_id(pid) {
-                return self.is_local_temp_folder(&parent);
-            }
-        }
-        false
+        names::is_temp_item(&self.db, item)
     }
 }
 
@@ -238,51 +229,55 @@ impl Filesystem for DriveFs {
     ) {
         let Some(item) = self.item(ino) else { return reply.error(ENOENT) };
         if let Some(new_size) = size {
-            let path = self.cache.path(&item.id);
+            if item.is_dir() {
+                return reply.error(EISDIR);
+            }
+            if item.is_google_doc() {
+                return reply.error(EACCES);
+            }
+            // Growing a file that isn't cached needs its current content first.
+            if new_size > 0 && !item.id.starts_with("local_") && !self.cache.is_fresh(&item) {
+                if let Err(e) = self.rt.block_on(self.cache.ensure(&item)) {
+                    warn!("no se pudo asegurar {} en caché: {e:#}", item.name);
+                    return reply.error(EIO);
+                }
+            }
             let has_open_writer = {
+                let _id_guard = self.cache.id_lock();
                 let mut handles = self.handles.lock().unwrap();
                 let mut found = false;
-                if let Some(h) = fh {
-                    if let Some(OpenFile::DiskRw { file, dirty, .. }) = handles.get_mut(&h) {
-                        let _ = file.set_len(new_size);
-                        *dirty = true;
-                        found = true;
-                    }
-                }
-                if !found {
-                    for handle in handles.values_mut() {
-                        if let OpenFile::DiskRw { item_id, file, dirty } = handle {
-                            if item_id == &item.id {
-                                let _ = file.set_len(new_size);
-                                *dirty = true;
-                                found = true;
+                // O_TRUNC without FUSE_ATOMIC_O_TRUNC arrives here with no fh: truncate
+                // through every writable handle of the inode (they share the blob).
+                for (h, handle) in handles.iter_mut() {
+                    if let OpenFile::DiskRw { file, ino: hino, dirty } = handle {
+                        if *hino == ino || fh == Some(*h) {
+                            if let Err(e) = file.set_len(new_size) {
+                                return reply.error(e.raw_os_error().unwrap_or(EIO));
                             }
+                            *dirty = true;
+                            found = true;
                         }
                     }
                 }
                 if !found {
-                    if !path.exists() {
-                        if new_size == 0 {
-                            let _ = File::create(&path);
-                        } else {
-                            let _ = self.rt.block_on(self.cache.ensure(&item));
-                        }
-                    }
-                    if path.exists() {
-                        let _ = OpenOptions::new().write(true).open(&path).and_then(|f| f.set_len(new_size));
+                    // Re-read under the lock: the id (and so the blob path) may have changed.
+                    let Some(cur) = self.item(ino) else { return reply.error(ENOENT) };
+                    let path = self.cache.path(&cur.id);
+                    let res = OpenOptions::new()
+                        .write(true)
+                        .create(new_size == 0)
+                        .open(&path)
+                        .and_then(|f| f.set_len(new_size));
+                    if let Err(e) = res {
+                        warn!("no se pudo truncar {}: {e}", cur.name);
+                        return reply.error(e.raw_os_error().unwrap_or(EIO));
                     }
                 }
                 found
             };
-            let now = gdsync_core::now();
-            let _ = self.db.update_item_size_mtime(&item.id, new_size, now);
-            if !has_open_writer && !self.is_temp_item(&item) {
-                if path.exists() {
-                    let _ = self.db.cache_put(&item.id, &format!("mtime:{now}"), new_size);
-                }
-                let op = if item.id.starts_with("local_") { "create" } else { "update" };
-                self.enqueue(&item.id, op, None);
-            }
+            // With a writer open, release() queues the upload once the writes are done.
+            let enqueue = !has_open_writer && !self.is_temp_item(&item);
+            self.mark_changed(ino, new_size, enqueue);
         }
         let updated = self.item(ino).unwrap_or(item);
         reply.attr(&TTL, &self.attr(&updated));
@@ -328,42 +323,75 @@ impl Filesystem for DriveFs {
             return reply.error(EACCES);
         }
 
+        let truncate = write_mode && (flags & libc::O_TRUNC) != 0;
+        let db = self.db.clone();
         let cache = self.cache.clone();
         let handles = self.handles.clone();
         let next_fh = self.next_fh.clone();
-        let item_id = item.id.clone();
 
         self.rt.spawn(async move {
-            let path = match cache.ensure(&item).await {
-                Ok(p) => p,
-                Err(e) => {
-                    warn!("no se pudo asegurar {} en caché: {e:#}", item.name);
-                    return reply.error(EIO);
+            // The id of a new file changes when its first upload finishes (and its blob is
+            // renamed): resolve inode -> id -> blob under the id lock, retrying if it moved.
+            for _ in 0..5 {
+                let Ok(Some(item)) = db.by_ino(ino) else { return reply.error(ENOENT) };
+                if !truncate && !item.id.starts_with("local_") && !cache.is_fresh(&item) {
+                    if let Err(e) = cache.ensure(&item).await {
+                        warn!("no se pudo asegurar {} en caché: {e:#}", item.name);
+                        return reply.error(EIO);
+                    }
                 }
-            };
-
-            let file_res = if write_mode {
-                OpenOptions::new().read(true).write(true).open(&path)
-            } else {
-                File::open(&path)
-            };
-
-            match file_res {
-                Ok(f) => {
-                    let fh = next_fh.fetch_add(1, Ordering::Relaxed);
-                    let handle = if write_mode {
-                        OpenFile::DiskRw { file: f, item_id, dirty: false }
-                    } else {
-                        OpenFile::Disk(f)
-                    };
-                    handles.lock().unwrap().insert(fh, handle);
-                    reply.opened(fh, 0);
-                }
-                Err(e) => {
-                    warn!("error abriendo archivo en disco: {e:#}");
-                    reply.error(e.raw_os_error().unwrap_or(EIO));
-                }
+                let opened = {
+                    let _id_guard = cache.id_lock();
+                    match db.by_ino(ino) {
+                        Ok(Some(cur)) if cur.id == item.id => {
+                            let path = cache.path(&cur.id);
+                            let local = cur.id.starts_with("local_");
+                            if truncate {
+                                // O_TRUNC: the old content is irrelevant, never download it.
+                                Some(OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path))
+                            } else if cache.is_fresh(&cur) || (local && !path.exists()) {
+                                let _ = db.cache_touch(&cur.id);
+                                Some(if write_mode {
+                                    OpenOptions::new().read(true).write(true).create(local).truncate(false).open(&path)
+                                } else if local && !path.exists() {
+                                    OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)
+                                } else {
+                                    File::open(&path)
+                                })
+                            } else {
+                                None // changed remotely in between: fetch again
+                            }
+                        }
+                        Ok(Some(_)) => None, // id changed in between
+                        _ => return reply.error(ENOENT),
+                    }
+                };
+                let Some(file_res) = opened else { continue };
+                return match file_res {
+                    Ok(f) => {
+                        if truncate {
+                            // The upload is queued by release(): the handle is dirty.
+                            if let Err(e) = db.mark_local_change(ino, 0, gdsync_core::now(), false) {
+                                warn!("db: {e:#}");
+                            }
+                        }
+                        let fh = next_fh.fetch_add(1, Ordering::Relaxed);
+                        let handle = if write_mode {
+                            OpenFile::DiskRw { file: f, ino, dirty: truncate }
+                        } else {
+                            OpenFile::Disk(f)
+                        };
+                        handles.lock().unwrap().insert(fh, handle);
+                        reply.opened(fh, 0)
+                    }
+                    Err(e) => {
+                        warn!("error abriendo archivo en disco: {e:#}");
+                        reply.error(e.raw_os_error().unwrap_or(EIO))
+                    }
+                };
             }
+            warn!("no se pudo abrir ino {ino}: el archivo cambió repetidamente durante la apertura");
+            reply.error(EIO)
         });
     }
 
@@ -396,10 +424,10 @@ impl Filesystem for DriveFs {
             Ok(i) => i,
             Err(_) => return reply.error(EIO),
         };
+        self.mark_changed(ino, 0, false);
         let Some(created_item) = self.item(ino) else { return reply.error(EIO) };
-        let _ = self.db.cache_put(&local_id, &created_item.version(), 0);
 
-        let fh = self.new_handle(OpenFile::DiskRw { file, item_id: local_id.clone(), dirty: true });
+        let fh = self.new_handle(OpenFile::DiskRw { file, ino, dirty: true });
         reply.created(&TTL, &self.attr(&created_item), 0, fh, 0);
     }
 
@@ -457,7 +485,7 @@ impl Filesystem for DriveFs {
     fn write(
         &mut self,
         _req: &Request<'_>,
-        _ino: u64,
+        ino: u64,
         fh: u64,
         offset: i64,
         data: &[u8],
@@ -468,13 +496,16 @@ impl Filesystem for DriveFs {
     ) {
         let mut handles = self.handles.lock().unwrap();
         match handles.get_mut(&fh) {
-            Some(OpenFile::DiskRw { file, item_id, dirty }) => {
+            Some(OpenFile::DiskRw { file, ino: hino, dirty }) => {
                 if let Err(e) = file.write_all_at(data, offset as u64) {
                     return reply.error(e.raw_os_error().unwrap_or(EIO));
                 }
                 *dirty = true;
                 let new_size = file.metadata().map(|m| m.len()).unwrap_or(offset as u64 + data.len() as u64);
-                let _ = self.db.update_item_size_mtime(item_id, new_size, gdsync_core::now());
+                let hino = *hino;
+                debug_assert_eq!(hino, ino);
+                drop(handles);
+                self.mark_changed(hino, new_size, false);
                 reply.written(data.len() as u32);
             }
             Some(OpenFile::Disk(_)) => reply.error(EACCES),
@@ -501,34 +532,25 @@ impl Filesystem for DriveFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        let is_temp = self.item(ino).map(|i| self.is_temp_item(&i)).unwrap_or(false);
         let mut handles = self.handles.lock().unwrap();
-        if let Some(OpenFile::DiskRw { file, item_id, dirty }) = handles.remove(&fh) {
-            if dirty && !is_temp {
-                let still_open = handles.values().any(|h| match h {
-                    OpenFile::DiskRw { item_id: other_id, .. } => other_id == &item_id,
-                    _ => false,
-                });
+        if let Some(OpenFile::DiskRw { file, ino: hino, dirty }) = handles.remove(&fh) {
+            if dirty {
+                debug_assert_eq!(hino, ino);
+                let still_open = handles.values().any(|h| matches!(h, OpenFile::DiskRw { ino: other, .. } if *other == hino));
+                drop(handles);
                 let actual_size = file.metadata().map(|m| m.len()).unwrap_or(0);
-                let now = gdsync_core::now();
-                let _ = self.db.update_item_size_mtime(&item_id, actual_size, now);
-                let version = format!("mtime:{now}");
-                let _ = self.db.cache_put(&item_id, &version, actual_size);
+                let is_temp = self.item(hino).map(|i| self.is_temp_item(&i)).unwrap_or(true);
+                // Size, version and upload are recorded in one transaction against the
+                // item's current id, even if its first upload finished meanwhile.
+                self.mark_changed(hino, actual_size, !still_open && !is_temp);
                 self.cache.evict();
-                if !still_open {
-                    let op = if item_id.starts_with("local_") {
-                        "create"
-                    } else {
-                        "update"
-                    };
-                    self.enqueue(&item_id, op, None);
-                }
             }
         }
         reply.ok();
     }
 
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let _id_guard = self.cache.id_lock();
         let Some(parent_item) = self.item(parent) else { return reply.error(ENOENT) };
         let name_str = name.to_string_lossy();
         let target = self
@@ -554,6 +576,7 @@ impl Filesystem for DriveFs {
     }
 
     fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let _id_guard = self.cache.id_lock();
         let Some(parent_item) = self.item(parent) else { return reply.error(ENOENT) };
         let name_str = name.to_string_lossy();
         let target = self
@@ -592,6 +615,7 @@ impl Filesystem for DriveFs {
         flags: u32,
         reply: ReplyEmpty,
     ) {
+        let _id_guard = self.cache.id_lock();
         let Some(parent_item) = self.item(parent) else { return reply.error(ENOENT) };
         let Some(newparent_item) = self.item(newparent) else { return reply.error(ENOENT) };
         if !newparent_item.is_dir() {
@@ -643,21 +667,9 @@ impl Filesystem for DriveFs {
                     return reply.error(EIO);
                 }
                 let _ = std::fs::rename(self.cache.path(&item.id), self.cache.path(&existing.id));
-                let _ = self.db.cache_put(&existing.id, &format!("mtime:{now}"), file_size);
-                let _ = self.db.cancel_uploads(&item.id);
-                {
-                    let mut handles = self.handles.lock().unwrap();
-                    for handle in handles.values_mut() {
-                        if let OpenFile::DiskRw { item_id: hid, .. } = handle {
-                            if hid == &item.id {
-                                *hid = existing.id.clone();
-                            }
-                        }
-                    }
-                }
-                if !self.is_temp_context(&newparent_item, &newname_str) {
-                    self.enqueue(&existing.id, "update", None);
-                }
+                // Open handles are keyed by inode: they keep pointing at this item.
+                let enqueue = !self.is_temp_context(&newparent_item, &newname_str);
+                self.mark_changed(item.ino, file_size, enqueue);
                 return reply.ok();
             }
 

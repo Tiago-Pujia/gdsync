@@ -76,7 +76,18 @@ pub async fn poll_changes(drive: &Drive, db: &Db, cache: &Cache, cfg: &Config) -
                     || f.parents.iter().any(|p| db.by_id(p).map(|opt| opt.is_some()).unwrap_or(false));
 
                 if relevant {
+                    if db.has_pending_trash(&f.id)? {
+                        // Deleted locally; the trash just hasn't reached Drive yet.
+                        continue;
+                    }
                     if let Some(old) = db.by_id(&f.id)? {
+                        if db.cache_local_gen(&f.id)? > 0 {
+                            // Local changes not uploaded yet win: the pending upload will
+                            // overwrite the remote content, so keep the local copy.
+                            debug!("'{}' tiene cambios locales pendientes; se conserva la copia local", old.name);
+                            db.upsert_metadata_only(f)?;
+                            continue;
+                        }
                         if old.md5 != f.md5_checksum {
                             cache.forget(&f.id); // stale copy; re-downloaded on next open
                         }
@@ -116,6 +127,8 @@ where
             debug!("posponiendo subida de '{}' (op: {}) porque el archivo sigue abierto para escritura", task.file_id, task.op);
             continue;
         }
+        // Changes made from now on queue a new task instead of coalescing into this one.
+        db.mark_upload_started(task.id)?;
 
         let res: Result<()> = async {
             match task.op.as_str() {
@@ -130,6 +143,8 @@ where
                     if parent_id.starts_with("local_") {
                         anyhow::bail!("esperando a que el directorio padre '{}' se suba antes de subir '{}'", parent_id, item.name);
                     }
+                    // Snapshot before reading the file: tells whether it changed during the upload.
+                    let gen = db.cache_local_gen(&task.file_id)?;
                     let local_path = cache.path(&task.file_id);
                     info!("subiendo nuevo archivo '{}' desde '{}'", item.name, local_path.display());
                     let remote = if local_path.exists() {
@@ -138,18 +153,48 @@ where
                         drive.create_remote_file(&item.name, parent_id, &item.mime, Vec::new()).await?
                     };
                     let mtime = remote.modified_time.as_deref().and_then(crate::db::parse_rfc3339).unwrap_or(0);
-                    let new_cache_path = cache.path(&remote.id);
-                    if local_path.exists() {
-                        let _ = tokio::fs::rename(&local_path, &new_cache_path).await;
-                    }
-                    let file_size = remote.size.as_deref().and_then(|s| s.parse::<u64>().ok())
-                        .or_else(|| std::fs::metadata(&new_cache_path).ok().map(|m| m.len()))
-                        .unwrap_or(item.size);
-                    db.replace_file_id(&task.file_id, &remote.id, remote.md5_checksum.as_deref(), mtime, file_size)?;
-                    cache.evict();
-                    let _ = db.cancel_pending_updates(&remote.id);
+                    let file_size = remote.size.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+
+                    // Bind the local item to its Drive id, unless it was deleted (or moved
+                    // somewhere local-only) while uploading: then the remote copy must go.
+                    let bound = {
+                        let _id_guard = cache.id_lock();
+                        match db.by_id(&task.file_id)? {
+                            Some(cur) if !crate::names::is_temp_item(db, &cur) => {
+                                let content = Some((gen, remote.md5_checksum.as_deref(), mtime, file_size));
+                                let ok = db.replace_file_id(&task.file_id, &remote.id, content, mtime)?;
+                                if ok && local_path.exists() {
+                                    if let Err(e) = std::fs::rename(&local_path, cache.path(&remote.id)) {
+                                        tracing::warn!("no se pudo renombrar la copia en caché de '{}': {e}", item.name);
+                                    }
+                                }
+                                ok.then_some(cur)
+                            }
+                            _ => None,
+                        }
+                    };
                     db.complete_upload(task.id)?;
                     done += 1;
+
+                    let Some(cur) = bound else {
+                        info!("'{}' se borró localmente durante la subida; enviando la copia remota a la papelera", item.name);
+                        if let Err(e) = drive.trash_remote_file(&remote.id).await {
+                            tracing::warn!("no se pudo enviar a la papelera '{}': {e:#}; se reintentará", remote.id);
+                            db.enqueue_upload(&remote.id, "trash", None)?;
+                        }
+                        return Ok(());
+                    };
+                    // Renames/moves done while uploading only changed the local row.
+                    if cur.name != remote.name {
+                        let payload = serde_json::json!({ "name": cur.name }).to_string();
+                        db.enqueue_upload(&remote.id, "rename", Some(&payload))?;
+                    }
+                    let cur_parent = cur.parent_id.as_deref().unwrap_or("root");
+                    if cur_parent != parent_id {
+                        let payload = serde_json::json!({ "new_parent": cur_parent, "old_parent": parent_id }).to_string();
+                        db.enqueue_upload(&remote.id, "move", Some(&payload))?;
+                    }
+                    cache.evict();
                 }
                 "update" => {
                     let Some(item) = db.by_id(&task.file_id)? else {
@@ -161,18 +206,21 @@ where
                     if task.file_id.starts_with("local_") {
                         anyhow::bail!("esperando a que se complete la subida inicial de '{}'", task.file_id);
                     }
+                    let gen = db.cache_local_gen(&task.file_id)?;
                     let local_path = cache.path(&task.file_id);
                     if local_path.exists() {
-                        let meta = tokio::fs::metadata(&local_path).await?;
-                        let data_len = meta.len();
+                        let data_len = tokio::fs::metadata(&local_path).await?.len();
                         info!("subiendo cambios de '{}' ({data_len} bytes)", item.name);
                         let remote = drive.update_file_path(&task.file_id, &item.mime, &local_path).await?;
                         let mtime = remote.modified_time.as_deref().and_then(crate::db::parse_rfc3339).unwrap_or(0);
-                        db.update_item_size_mtime(&task.file_id, data_len, mtime)?;
-                        let _ = db.cache_put(&task.file_id, &format!("mtime:{mtime}"), data_len);
+                        let size = remote.size.as_deref().and_then(|s| s.parse::<u64>().ok()).unwrap_or(data_len);
+                        if !db.finish_content_upload(&task.file_id, gen, remote.md5_checksum.as_deref(), mtime, size)? {
+                            debug!("'{}' cambió durante la subida; se volverá a subir", item.name);
+                        }
                         cache.evict();
+                    } else {
+                        tracing::warn!("no hay copia local de '{}' para subir; descartando tarea #{}", item.name, task.id);
                     }
-                    let _ = db.cancel_pending_updates(&task.file_id);
                     db.complete_upload(task.id)?;
                     done += 1;
                 }
@@ -190,9 +238,19 @@ where
                     info!("creando carpeta remota '{}'", item.name);
                     let remote = drive.create_remote_folder(&item.name, parent_id).await?;
                     let mtime = remote.modified_time.as_deref().and_then(crate::db::parse_rfc3339).unwrap_or(0);
-                    db.replace_file_id(&task.file_id, &remote.id, None, mtime, 0)?;
+                    let bound = {
+                        let _id_guard = cache.id_lock();
+                        db.replace_file_id(&task.file_id, &remote.id, None, mtime)?
+                    };
                     db.complete_upload(task.id)?;
                     done += 1;
+                    if !bound {
+                        info!("'{}' se borró localmente mientras se creaba; enviando la copia remota a la papelera", item.name);
+                        if let Err(e) = drive.trash_remote_file(&remote.id).await {
+                            tracing::warn!("no se pudo enviar a la papelera '{}': {e:#}; se reintentará", remote.id);
+                            db.enqueue_upload(&remote.id, "trash", None)?;
+                        }
+                    }
                 }
                 "shortcut" => {
                     let Some(item) = db.by_id(&task.file_id)? else {
@@ -218,9 +276,19 @@ where
                     info!("creando acceso directo remoto '{}' apuntando a '{}'", item.name, target_id);
                     let remote = drive.create_remote_shortcut(&item.name, parent_id, &target_id).await?;
                     let mtime = remote.modified_time.as_deref().and_then(crate::db::parse_rfc3339).unwrap_or(0);
-                    db.replace_file_id(&task.file_id, &remote.id, None, mtime, 0)?;
+                    let bound = {
+                        let _id_guard = cache.id_lock();
+                        db.replace_file_id(&task.file_id, &remote.id, None, mtime)?
+                    };
                     db.complete_upload(task.id)?;
                     done += 1;
+                    if !bound {
+                        info!("'{}' se borró localmente mientras se creaba; enviando la copia remota a la papelera", item.name);
+                        if let Err(e) = drive.trash_remote_file(&remote.id).await {
+                            tracing::warn!("no se pudo enviar a la papelera '{}': {e:#}; se reintentará", remote.id);
+                            db.enqueue_upload(&remote.id, "trash", None)?;
+                        }
+                    }
                 }
                 "trash" => {
                     info!("enviando a la papelera '{}'", task.file_id);

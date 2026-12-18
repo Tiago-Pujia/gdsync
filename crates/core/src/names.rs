@@ -171,6 +171,35 @@ pub fn is_temp_file(name: &str) -> bool {
         || matches!(name, ".DS_Store" | "Thumbs.db" | "4913")
 }
 
+/// True if `dir` itself or any ancestor is a local-only temporary folder (e.g. `.Trash-1000`).
+pub fn is_local_temp_folder(db: &Db, dir: &Item) -> bool {
+    let mut curr = Some(dir.clone());
+    let mut hops = 0;
+    while let Some(it) = curr {
+        if hops > 32 {
+            break;
+        }
+        hops += 1;
+        if it.id.starts_with("local_") && is_temp_file(&it.name) {
+            return true;
+        }
+        curr = it.parent_id.as_deref().and_then(|pid| db.by_id(pid).ok().flatten());
+    }
+    false
+}
+
+/// True if `item` is temporary or lives inside a local-only temporary folder:
+/// it stays local and is never uploaded.
+pub fn is_temp_item(db: &Db, item: &Item) -> bool {
+    if is_temp_file(&item.name) {
+        return true;
+    }
+    match item.parent_id.as_deref().map(|pid| db.by_id(pid)) {
+        Some(Ok(Some(parent))) => is_local_temp_folder(db, &parent),
+        _ => false,
+    }
+}
+
 /// Decodes percent-encoded URL strings like %20 -> space.
 pub fn decode_percent(s: &str) -> String {
     let mut bytes = Vec::new();

@@ -236,7 +236,22 @@ impl Db {
              );
              CREATE INDEX IF NOT EXISTS upload_queue_status ON upload_queue(status);",
         )?;
+        // Columns added after the first release: plain ALTERs when missing.
+        Self::add_column_if_missing(&conn, "cache", "local_gen", "INTEGER NOT NULL DEFAULT 0")?;
+        Self::add_column_if_missing(&conn, "upload_queue", "started", "INTEGER NOT NULL DEFAULT 0")?;
         Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    fn add_column_if_missing(conn: &Connection, table: &str, column: &str, decl: &str) -> Result<()> {
+        let exists: bool = conn.query_row(
+            &format!("SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"),
+            [column],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"))?;
+        }
+        Ok(())
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -369,30 +384,154 @@ impl Db {
         Ok(())
     }
 
-    pub fn replace_file_id(&self, old_id: &str, new_id: &str, md5: Option<&str>, mtime: i64, size: u64) -> Result<()> {
-        let version = md5.map(|s| s.to_string()).unwrap_or_else(|| format!("mtime:{mtime}"));
+    /// Records a local content change of the file with inode `ino`: size/mtime, drops the
+    /// remote md5 (the local copy is now the newest version) and bumps the cache row's
+    /// `local_gen`, which protects the local copy from re-downloads, remote overwrites
+    /// and eviction until it is uploaded. With `enqueue`, it also queues the upload in
+    /// the same transaction, so the id used can't go stale if the first upload of a new
+    /// file finishes concurrently. Returns the item's current id (None if it no longer exists).
+    pub fn mark_local_change(&self, ino: u64, size: u64, mtime: i64, enqueue: bool) -> Result<Option<(String, bool)>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
+        let id: Option<String> = tx
+            .query_row("SELECT id FROM items WHERE ino=?1", [ino as i64], |r| r.get(0))
+            .optional()?;
+        let Some(id) = id else { return Ok(None) };
         tx.execute(
-            "UPDATE items SET id=?1, md5=?2, mtime=?3, size=CASE WHEN ?4 > 0 THEN ?4 ELSE size END WHERE id=?5",
-            params![new_id, md5, mtime, size as i64, old_id],
+            "UPDATE items SET size=?2, mtime=?3, md5=NULL WHERE id=?1",
+            params![id, size as i64, mtime],
         )?;
+        // Generations come from one global sequence, never per row: an editor's save
+        // moves the temp file's row onto the original, and a per-row counter could then
+        // land on the very value an in-flight upload of the original took (ABA).
+        let gen: i64 = tx.query_row(
+            "INSERT INTO kv(key,value) VALUES('local_gen_seq','1')
+             ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1
+             RETURNING CAST(value AS INTEGER)",
+            [],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "INSERT INTO cache(id,version,size,last_access,local_gen) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(id) DO UPDATE SET version=excluded.version, size=excluded.size,
+                 last_access=excluded.last_access, local_gen=excluded.local_gen",
+            params![id, format!("mtime:{mtime}"), size as i64, now(), gen],
+        )?;
+        let mut queued = false;
+        if enqueue {
+            let op = if id.starts_with("local_") { "create" } else { "update" };
+            queued = Self::enqueue_with(&tx, &id, op, None)? > 0;
+        }
+        tx.commit()?;
+        Ok(Some((id, queued)))
+    }
+
+    /// Generation of unsynced local changes of a cached file (0 = in sync with Drive).
+    pub fn cache_local_gen(&self, id: &str) -> Result<i64> {
+        Ok(self
+            .conn()
+            .query_row("SELECT local_gen FROM cache WHERE id=?1", [id], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// Applies the result of a content upload taken when the local generation was `gen`.
+    /// Only if the file did not change meanwhile does the remote version become the
+    /// cached one; otherwise the local copy stays authoritative and the pending task
+    /// queued by the newer change uploads it again.
+    fn apply_uploaded_content(
+        tx: &Connection,
+        id: &str,
+        gen: i64,
+        md5: Option<&str>,
+        mtime: i64,
+        size: u64,
+    ) -> rusqlite::Result<bool> {
+        let current: Option<i64> = tx
+            .query_row("SELECT local_gen FROM cache WHERE id=?1", [id], |r| r.get(0))
+            .optional()?;
+        if current.unwrap_or(0) != gen {
+            return Ok(false);
+        }
+        let version = md5.map(|s| s.to_string()).unwrap_or_else(|| format!("mtime:{mtime}"));
+        tx.execute(
+            "UPDATE items SET md5=?2, mtime=?3, size=?4 WHERE id=?1",
+            params![id, md5, mtime, size as i64],
+        )?;
+        tx.execute(
+            "UPDATE cache SET version=?2, size=?3, local_gen=0 WHERE id=?1",
+            params![id, version, size as i64],
+        )?;
+        // Content tasks queued before this upload started were coalesced into it.
+        tx.execute(
+            "DELETE FROM upload_queue WHERE file_id=?1 AND op IN ('create','update')
+                 AND status='pending' AND started=0",
+            [id],
+        )?;
+        Ok(true)
+    }
+
+    /// Finishes a content update of `id` (see `apply_uploaded_content`).
+    pub fn finish_content_upload(&self, id: &str, gen: i64, md5: Option<&str>, mtime: i64, size: u64) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let applied = Self::apply_uploaded_content(&tx, id, gen, md5, mtime, size)?;
+        tx.commit()?;
+        Ok(applied)
+    }
+
+    /// Gives a local item (`local_…`) the id Drive assigned it. Returns false when the
+    /// item no longer exists (deleted while it was being uploaded).
+    ///
+    /// `content` is `Some((gen, md5, mtime, size))` for files: the uploaded content only
+    /// becomes the cached version if the local generation is still `gen`.
+    pub fn replace_file_id(
+        &self,
+        old_id: &str,
+        new_id: &str,
+        content: Option<(i64, Option<&str>, i64, u64)>,
+        mtime: i64,
+    ) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let n = tx.execute("UPDATE items SET id=?1 WHERE id=?2", params![new_id, old_id])?;
+        if n == 0 {
+            return Ok(false);
+        }
         tx.execute(
             "UPDATE items SET parent_id=?1 WHERE parent_id=?2",
             params![new_id, old_id],
         )?;
-        tx.execute(
-            "UPDATE cache SET id=?1, version=?3, size=CASE WHEN ?4 > 0 THEN ?4 ELSE size END WHERE id=?2",
-            params![new_id, old_id, version, size as i64],
-        )?;
+        tx.execute("UPDATE cache SET id=?1 WHERE id=?2", params![new_id, old_id])?;
         tx.execute(
             "UPDATE upload_queue SET file_id=?1 WHERE file_id=?2",
             params![new_id, old_id],
         )?;
+        // Tasks queued while the first upload was running would create a duplicate:
+        // the file exists in Drive now, so a later content change is an update.
+        tx.execute(
+            "UPDATE upload_queue SET op='update' WHERE file_id=?1 AND op='create' AND started=0",
+            [new_id],
+        )?;
+        tx.execute(
+            "DELETE FROM upload_queue WHERE file_id=?1 AND op IN ('mkdir','shortcut') AND started=0",
+            [new_id],
+        )?;
+        match content {
+            Some((gen, md5, remote_mtime, size)) => {
+                Self::apply_uploaded_content(&tx, new_id, gen, md5, remote_mtime, size)?;
+            }
+            None => {
+                tx.execute("UPDATE items SET mtime=?2 WHERE id=?1", params![new_id, mtime])?;
+            }
+        }
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
+    /// Editor atomic save: the local item with inode `new_ino` takes over the id (and
+    /// sharing metadata) of the existing remote file it replaces. Moves the cache row
+    /// along; the caller renames the blob and records the change with `mark_local_change`.
     pub fn replace_existing_with_local(
         &self,
         existing_id: &str,
@@ -411,13 +550,33 @@ impl Db {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap_or((None, 0, "application/octet-stream".to_string()));
+        let local_id: Option<String> = tx
+            .query_row("SELECT id FROM items WHERE ino=?1", [new_ino as i64], |r| r.get(0))
+            .optional()?;
 
         tx.execute("DELETE FROM items WHERE id=?1", [existing_id])?;
         tx.execute(
             "UPDATE items SET id=?1, name=?2, parent_id=?3, size=?4, md5=NULL, mtime=?5, web_link=?7, pinned=?8, mime=?9 WHERE ino=?6",
             params![existing_id, new_name, parent_id, size as i64, mtime, new_ino as i64, web_link, pinned, mime],
         )?;
+        if let Some(local_id) = local_id {
+            tx.execute("DELETE FROM cache WHERE id=?1", [existing_id])?;
+            tx.execute("UPDATE cache SET id=?1 WHERE id=?2", params![existing_id, local_id])?;
+            tx.execute("DELETE FROM upload_queue WHERE file_id=?1", [local_id])?;
+        }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Updates the metadata of an item from Drive while keeping its content fields
+    /// (size, md5, mtime): used when the local copy has changes not yet uploaded.
+    pub fn upsert_metadata_only(&self, f: &RemoteFile) -> Result<()> {
+        let root = self.kv_get("root_id")?;
+        let parent = if root.as_deref() == Some(f.id.as_str()) { None } else { f.parents.first().cloned() };
+        self.conn().execute(
+            "UPDATE items SET parent_id=?2, name=?3, web_link=COALESCE(?4, web_link) WHERE id=?1",
+            params![f.id, parent, f.name, f.web_view_link],
+        )?;
         Ok(())
     }
 
@@ -852,23 +1011,25 @@ impl Db {
     // ---- upload queue ----
 
     pub fn enqueue_upload(&self, file_id: &str, op: &str, payload: Option<&str>) -> Result<i64> {
-        let conn = self.conn();
-        // Coalesce / deduplicate pending upload tasks
-        if op == "update" {
+        Ok(Self::enqueue_with(&self.conn(), file_id, op, payload)?)
+    }
+
+    /// Queues a task, coalescing it with an equivalent one that hasn't started yet.
+    /// A task already being processed (`started=1`) doesn't absorb new changes: the
+    /// upload may have read the file before them.
+    fn enqueue_with(conn: &Connection, file_id: &str, op: &str, payload: Option<&str>) -> rusqlite::Result<i64> {
+        let dup_ops = match op {
+            "update" => Some("'create', 'update'"),
+            "create" => Some("'create'"),
+            _ => None,
+        };
+        if let Some(ops) = dup_ops {
             let exists: bool = conn
                 .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM upload_queue WHERE file_id=?1 AND status='pending' AND op IN ('create', 'update'))",
-                    [file_id],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if exists {
-                return Ok(0);
-            }
-        } else if op == "create" {
-            let exists: bool = conn
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM upload_queue WHERE file_id=?1 AND status='pending' AND op='create')",
+                    &format!(
+                        "SELECT EXISTS(SELECT 1 FROM upload_queue WHERE file_id=?1 AND status='pending'
+                             AND started=0 AND op IN ({ops}))"
+                    ),
                     [file_id],
                     |r| r.get(0),
                 )
@@ -884,6 +1045,27 @@ impl Db {
             params![file_id, op, payload, now()],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    /// Marks a task as being processed, so later changes queue a new task.
+    pub fn mark_upload_started(&self, id: i64) -> Result<()> {
+        self.conn().execute("UPDATE upload_queue SET started=1 WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    /// At daemon start nothing is being processed.
+    pub fn reset_started_uploads(&self) -> Result<()> {
+        self.conn().execute("UPDATE upload_queue SET started=0 WHERE started<>0", [])?;
+        Ok(())
+    }
+
+    /// True if a trash of `file_id` is still waiting to reach Drive.
+    pub fn has_pending_trash(&self, file_id: &str) -> Result<bool> {
+        Ok(self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM upload_queue WHERE file_id=?1 AND op='trash')",
+            [file_id],
+            |r| r.get(0),
+        )?)
     }
 
     pub fn peek_pending_uploads(&self, limit: usize) -> Result<Vec<UploadTask>> {
@@ -955,7 +1137,7 @@ impl Db {
 
     pub fn update_upload_status(&self, id: i64, status: &str, error: Option<&str>) -> Result<()> {
         self.conn().execute(
-            "UPDATE upload_queue SET status=?2, attempts=attempts+1, last_error=?3 WHERE id=?1",
+            "UPDATE upload_queue SET status=?2, attempts=attempts+1, last_error=?3, started=0 WHERE id=?1",
             params![id, status, error],
         )?;
         Ok(())
@@ -1143,7 +1325,7 @@ impl Db {
         let conn = self.conn();
         let mut stmt = conn.prepare(
             "SELECT c.id, c.size FROM cache c LEFT JOIN items i ON i.id=c.id
-             WHERE COALESCE(i.pinned,0)=0
+             WHERE COALESCE(i.pinned,0)=0 AND c.local_gen=0
              ORDER BY (i.id IS NOT NULL), c.last_access",
         )?;
         let rows = stmt
@@ -1343,7 +1525,7 @@ mod tests {
         let ino = db.insert_local_item("local_123", Some("ROOT"), "borrador.txt", "text/plain", 50, 200).unwrap();
         assert!(db.by_id("local_123").unwrap().is_some());
 
-        db.replace_file_id("local_123", "remote_abc", Some("hash123"), 300, 50).unwrap();
+        assert!(db.replace_file_id("local_123", "remote_abc", Some((0, Some("hash123"), 300, 50)), 300).unwrap());
         assert!(db.by_id("local_123").unwrap().is_none());
 
         let replaced = db.by_id("remote_abc").unwrap().unwrap();
@@ -1354,6 +1536,146 @@ mod tests {
 
         db.remove("remote_abc").unwrap();
         assert!(db.by_id("remote_abc").unwrap().is_none());
+    }
+
+    fn pending_ops(db: &Db, file_id: &str) -> Vec<(String, bool)> {
+        let conn = db.conn();
+        let mut stmt = conn
+            .prepare("SELECT op, started FROM upload_queue WHERE file_id=?1 AND status='pending' ORDER BY id")
+            .unwrap();
+        stmt.query_map([file_id], |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn test_local_change_keeps_version_consistent_and_dirty() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert_root(&rf("ROOT", "Mi unidad", "", FOLDER_MIME)).unwrap();
+        let mut f = rf("remote_1", "cv.yaml", "ROOT", "text/plain");
+        f.md5_checksum = Some("old_md5".into());
+        f.size = Some("5664".into());
+        db.upsert(&f).unwrap();
+        db.cache_put("remote_1", "old_md5", 5664).unwrap();
+        let ino = db.by_id("remote_1").unwrap().unwrap().ino;
+
+        let (id, queued) = db.mark_local_change(ino, 5021, 1000, true).unwrap().unwrap();
+        assert_eq!(id, "remote_1");
+        assert!(queued);
+        let item = db.by_id("remote_1").unwrap().unwrap();
+        assert_eq!(item.size, 5021);
+        assert_eq!(item.md5, None, "a local edit must drop the remote md5");
+        // The cached copy is the current version: it must not be re-downloaded.
+        assert_eq!(db.cache_version("remote_1").unwrap().as_deref(), Some(item.version().as_str()));
+        assert_eq!(db.cache_local_gen("remote_1").unwrap(), 1);
+        // Files with unsynced changes are never evicted.
+        assert!(db.cache_evictable().unwrap().iter().all(|(id, _)| id != "remote_1"));
+
+        // Coalesced while the task hasn't started...
+        db.mark_local_change(ino, 5021, 1001, true).unwrap();
+        assert_eq!(pending_ops(&db, "remote_1").len(), 1);
+        // ...but not once the worker began uploading: that upload may miss this change.
+        let task = db.peek_pending_uploads(10).unwrap().remove(0);
+        db.mark_upload_started(task.id).unwrap();
+        let gen_at_start = db.cache_local_gen("remote_1").unwrap();
+        db.mark_local_change(ino, 4000, 1002, true).unwrap();
+        assert_eq!(pending_ops(&db, "remote_1"), vec![("update".into(), true), ("update".into(), false)]);
+
+        // The finished upload is stale: local stays authoritative, the new task stays.
+        assert!(!db.finish_content_upload("remote_1", gen_at_start, Some("mid_md5"), 1003, 5021).unwrap());
+        db.complete_upload(task.id).unwrap();
+        let item = db.by_id("remote_1").unwrap().unwrap();
+        assert_eq!(item.size, 4000);
+        assert_eq!(item.md5, None);
+        assert!(db.cache_local_gen("remote_1").unwrap() > 0);
+        assert_eq!(pending_ops(&db, "remote_1"), vec![("update".into(), false)]);
+
+        // Second upload without changes in between: now in sync.
+        let task = db.peek_pending_uploads(10).unwrap().remove(0);
+        db.mark_upload_started(task.id).unwrap();
+        let gen = db.cache_local_gen("remote_1").unwrap();
+        assert!(db.finish_content_upload("remote_1", gen, Some("new_md5"), 1004, 4000).unwrap());
+        db.complete_upload(task.id).unwrap();
+        let item = db.by_id("remote_1").unwrap().unwrap();
+        assert_eq!(item.md5.as_deref(), Some("new_md5"));
+        assert_eq!(db.cache_version("remote_1").unwrap().as_deref(), Some("new_md5"));
+        assert_eq!(db.cache_local_gen("remote_1").unwrap(), 0);
+        assert!(pending_ops(&db, "remote_1").is_empty());
+    }
+
+    #[test]
+    fn test_first_upload_racing_with_local_changes() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert_root(&rf("ROOT", "Mi unidad", "", FOLDER_MIME)).unwrap();
+        let ino = db.insert_local_item("local_a", Some("ROOT"), "a.txt", "text/plain", 0, 100).unwrap();
+        db.mark_local_change(ino, 5664, 101, true).unwrap();
+        let task = db.peek_pending_uploads(10).unwrap().remove(0);
+        db.mark_upload_started(task.id).unwrap();
+        let gen = db.cache_local_gen("local_a").unwrap();
+
+        // Rewritten (shorter) while the first upload is running.
+        let (id, queued) = db.mark_local_change(ino, 5021, 102, true).unwrap().unwrap();
+        assert_eq!(id, "local_a");
+        assert!(queued);
+
+        assert!(db.replace_file_id("local_a", "R1", Some((gen, Some("big_md5"), 103, 5664)), 103).unwrap());
+        db.complete_upload(task.id).unwrap();
+        let item = db.by_id("R1").unwrap().unwrap();
+        assert_eq!(item.ino, ino);
+        assert_eq!(item.size, 5021, "the remote size of the stale upload must not win");
+        assert_eq!(item.md5, None);
+        assert_eq!(db.cache_version("R1").unwrap().as_deref(), Some(item.version().as_str()));
+        // The queued 'create' would duplicate the file: it is an update of R1 now.
+        assert_eq!(pending_ops(&db, "R1"), vec![("update".into(), false)]);
+
+        // A change after the rebinding targets the new id directly.
+        let (id, _) = db.mark_local_change(ino, 10, 104, true).unwrap().unwrap();
+        assert_eq!(id, "R1");
+        assert_eq!(pending_ops(&db, "R1"), vec![("update".into(), false)]);
+    }
+
+    #[test]
+    fn test_editor_save_during_upload_does_not_reuse_generation() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert_root(&rf("ROOT", "Mi unidad", "", FOLDER_MIME)).unwrap();
+        let mut f = rf("R", "g.txt", "ROOT", "text/plain");
+        f.md5_checksum = Some("m0".into());
+        db.upsert(&f).unwrap();
+        db.cache_put("R", "m0", 10).unwrap();
+        let r_ino = db.by_id("R").unwrap().unwrap().ino;
+        // Original rewritten with the same number of operations as the temp file below.
+        for _ in 0..3 {
+            db.mark_local_change(r_ino, 9000, 100, true).unwrap();
+        }
+        let task = db.peek_pending_uploads(10).unwrap().remove(0);
+        db.mark_upload_started(task.id).unwrap();
+        let gen = db.cache_local_gen("R").unwrap();
+
+        let tmp_ino = db.insert_local_item("local_t", Some("ROOT"), ".goutputstream-X", "text/plain", 0, 101).unwrap();
+        for _ in 0..2 {
+            db.mark_local_change(tmp_ino, 5021, 101, false).unwrap();
+        }
+        db.replace_existing_with_local("R", tmp_ino, "g.txt", "ROOT", 5021, 102).unwrap();
+        db.mark_local_change(tmp_ino, 5021, 102, true).unwrap();
+
+        assert!(!db.finish_content_upload("R", gen, Some("m9000"), 103, 9000).unwrap());
+        db.complete_upload(task.id).unwrap();
+        assert_eq!(db.by_id("R").unwrap().unwrap().size, 5021);
+        assert_eq!(pending_ops(&db, "R"), vec![("update".into(), false)]);
+    }
+
+    #[test]
+    fn test_first_upload_of_deleted_file_is_not_bound() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert_root(&rf("ROOT", "Mi unidad", "", FOLDER_MIME)).unwrap();
+        let ino = db.insert_local_item("local_d", Some("ROOT"), "d.txt", "text/plain", 0, 100).unwrap();
+        db.mark_local_change(ino, 5664, 101, true).unwrap();
+        db.remove("local_d").unwrap();
+        db.cancel_uploads("local_d").unwrap();
+        assert!(!db.replace_file_id("local_d", "R1", Some((1, Some("m"), 102, 5664)), 102).unwrap());
+        assert!(db.by_id("R1").unwrap().is_none());
+        assert!(db.mark_local_change(ino, 1, 103, true).unwrap().is_none());
     }
 
     #[test]
